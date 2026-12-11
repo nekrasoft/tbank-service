@@ -45,8 +45,8 @@ class TestAddBusinessDays:
         """Несколько рабочих дней."""
         d = date(2026, 3, 16)  # понедельник
         result = add_business_days(d, 5)
-        # пн, вт, ср, чт, пт = 5 дней
-        assert result == date(2026, 3, 20)
+        # Стартовый понедельник исключён: вт, ср, чт, пт и следующий пн.
+        assert result == date(2026, 3, 23)
 
 
 class TestBuildInvoiceWorkDateWindow:

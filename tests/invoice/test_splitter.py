@@ -169,8 +169,9 @@ class TestNormalizeGroupRules:
                 counterparty_short_name="Тестовый",
                 works=works,
             )
-            assert len(result) == 2
+            assert len(result) == 1
             default_group = next(g for g in result if g.key == "default")
+            assert default_group.works == works
             assert default_group.label == "Остальное"
 
     def test_multiple_emails_in_group(self):
@@ -182,6 +183,7 @@ class TestNormalizeGroupRules:
                         {
                             "key": "multi",
                             "label": "Мульти",
+                            "note_contains_any": ["work"],
                             "email": ["a@test.ru", "b@test.ru"],
                         },
                     ]
