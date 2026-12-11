@@ -107,6 +107,8 @@ def _parse_revenue(value: object) -> Decimal | None:
 def _comment_unit_and_volume_m3(work: Work) -> tuple[str, float]:
     """Единица и объём в м3 на 1 единицу для комментария счёта."""
     op_type = _get_operation_type(work)
+    if op_type == "hourly_work":
+        return "ч", 0.0
     if op_type == "trip_removal":
         return "рейс", _TRIP_VOLUME_M3
     return "шт", _BUNKER_VOLUME_M3
@@ -291,7 +293,7 @@ def build_invoice_comment(
     body = (
         f"Оказаны услуги за период {period_text}:\n"
         + ", ".join(parts)
-        + f"\nОбщий объем: {total_volume_str} м3"
+        + (f"\nОбщий объем: {total_volume_str} м3" if any(_get_operation_type(w) != "hourly_work" for w in works) else "")
         + f"\n\n{payment_purpose_hint}"
     )
     return "\n".join([*header_lines, body]) if header_lines else body
@@ -340,7 +342,18 @@ def build_invoice_items(
 
         billing_unit = getattr(w, "billing_unit", None)
         unit = "шт"
-        if billing_unit == "м³":
+        if op_type == "hourly_work":
+            if billing_unit != "ч":
+                raise ValueError(f"Не заполнена единица тарифа для почасовой работы {w.id}")
+            amount_dec = _parse_revenue(w.object_count)
+            unit_price = _parse_revenue(getattr(w, "tariff", None))
+            revenue = _parse_revenue(getattr(w, "revenue", None))
+            if amount_dec is None or unit_price is None or revenue is None:
+                raise ValueError(f"Не заполнены часы, тариф или выручка для работы {w.id}")
+            if revenue != (amount_dec * unit_price).quantize(_MONEY_Q, rounding=ROUND_HALF_UP):
+                raise ValueError(f"Выручка не совпадает с часами и тарифом для работы {w.id}")
+            unit = "ч"
+        elif billing_unit == "м³":
             if op_type != "trip_removal":
                 raise ValueError("Тариф за м³ допустим только для вывоза с земли")
             volume = _parse_revenue(getattr(w, "volume", None))
