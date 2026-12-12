@@ -110,6 +110,14 @@ class Work(Base):
     billing_unit = Column(String(20), nullable=True)
     tariff = Column(Numeric(12, 2), nullable=True)
     revenue = Column(Numeric(14, 2), nullable=True, comment="Выручка из Google Sheets")
+    pickup_submission_key = Column(String(36), nullable=True)
+    volume_sync_pending = Column(Boolean, nullable=False, default=False, server_default="0")
+    invoice_review_required = Column(Boolean, nullable=False, default=False, server_default="0")
+    invoice_review_details = Column(Text, nullable=True)
+    invoice_review_signature = Column(String(64), nullable=True)
+    invoice_review_resolved_at = Column(DateTime, nullable=True)
+    invoice_review_resolved_by = Column(BigInteger, nullable=True)
+    invoice_review_resolution = Column(Text, nullable=True)
     sheet_row_hash = Column(String(64), nullable=False, unique=True, comment="Дедупликация")
     invoice_id = Column(Integer, ForeignKey("invoices.id", ondelete="SET NULL"), nullable=True)  # noqa: E501 — Invoice определена ниже
     created_at = Column(DateTime, default=datetime.utcnow)
@@ -118,6 +126,9 @@ class Work(Base):
     files = relationship("WorkFile", backref="work")
     __table_args__ = (
         Index("ix_works_invoice_null", "invoice_id"),
+        Index("uq_works_pickup_submission", "pickup_submission_key", unique=True),
+        Index("idx_works_invoice_review", "invoice_review_required"),
+        Index("idx_works_invoice_ready", "invoice_id", "volume_sync_pending", "counterparty_name", "date"),
         Index("ix_works_counterparty_note", "counterparty_name", "note"),
     )
 

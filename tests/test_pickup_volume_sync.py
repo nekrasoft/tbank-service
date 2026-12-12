@@ -1,0 +1,152 @@
+import importlib.util
+import json
+from datetime import date, datetime, timedelta
+from decimal import Decimal
+from pathlib import Path
+from unittest.mock import patch, Mock
+
+import pytest
+from sqlalchemy import create_engine, text, select, func, inspect
+from sqlalchemy.orm import Session
+
+from src.db.models import Work
+from src.db.repos.works import get_uninvoiced_by_counterparty, get_uninvoiced_by_counterparty_for_update, update_invoice_id
+from src.sheets.sync import sync_sheets_to_mysql
+from src.sheets.reader import read_works
+
+KEY = '12345678-1234-1234-1234-123456789abc'
+
+
+@pytest.fixture
+def session():
+    engine = create_engine('sqlite://')
+    Work.__table__.create(engine)
+    with engine.begin() as conn:
+        conn.execute(text("CREATE TABLE bunker_pickup_reports(id INTEGER PRIMARY KEY, submission_key TEXT UNIQUE, report_type TEXT, trip_volume_m3 NUMERIC, corrected_volume_m3 NUMERIC, volume_revision INT DEFAULT 0, sheet_row TEXT, sheets_status TEXT)"))
+        conn.execute(text("CREATE TABLE bunker_pickup_volume_corrections(id INTEGER PRIMARY KEY, report_id INT, revision INT, from_volume NUMERIC, to_volume NUMERIC, source TEXT, reason TEXT, created_at TEXT, delivered_at TEXT, UNIQUE(report_id,revision))"))
+        conn.execute(text("INSERT INTO bunker_pickup_reports(id,submission_key,report_type,trip_volume_m3,sheet_row,sheets_status) VALUES(1,:key,'trip',30,:row,'sent')"),
+                     {'key': KEY, 'row': json.dumps({'Объём, м³': '30'})})
+    with Session(engine) as session:
+        yield session
+
+
+def row(volume='36', hash='original'):
+    return {'date': '01.10.2026', 'counterparty_name': 'Клиент', 'structure': 'ЮЛ - Вывоз мусора',
+            'operation': 'Поступление по основной деятельности', 'object_count': '1', 'sheet_row_hash': hash,
+            'pickup_submission_key': KEY, 'note': 'Площадка', 'volume': volume, 'billing_unit': 'м³', 'tariff': '1200',
+            'revenue': str(Decimal(volume) * 1200)}
+
+
+def seed(session, **changes):
+    data = dict(id=1, date=date(2026, 10, 1), counterparty_name='Клиент', volume=Decimal('30'), tariff=Decimal('1200'),
+                revenue=Decimal('36000'), sheet_row_hash='original', invoice_id=None, billing_unit='м³')
+    data.update(changes)
+    session.add(Work(**data))
+    session.commit()
+
+
+def sync(session, record):
+    session.execute(text("UPDATE bunker_pickup_volume_corrections SET delivered_at='2000-01-01 00:00:00'"))
+    session.commit()
+    with patch('src.sheets.sync.get_session', return_value=session), patch('src.sheets.sync.read_counterparties', return_value=[]), \
+         patch('src.sheets.sync.read_works', return_value=[record]):
+        return sync_sheets_to_mysql()
+
+
+def test_legacy_work_links_once_then_note_changes_do_not_duplicate_it(session):
+    seed(session)
+    assert sync(session, row()) == 0
+    assert sync(session, dict(row('40', 'changed-note-hash'), note='Уточнённая площадка')) == 0
+    work = session.get(Work, 1)
+    assert work.pickup_submission_key == KEY
+    assert work.volume == Decimal('40') and work.revenue == Decimal('48000')
+    assert work.sheet_row_hash == 'changed-note-hash'
+    assert session.scalar(select(func.count()).select_from(Work)) == 1
+    history = session.execute(text('SELECT * FROM bunker_pickup_volume_corrections ORDER BY revision')).mappings().all()
+    assert len(history) == 2 and history[0]['source'] == 'sheets'
+    assert history[0]['from_volume'] == 30 and history[1]['to_volume'] == 40
+
+
+def test_issued_volume_stays_frozen_and_new_source_change_reopens_review(session):
+    seed(session, invoice_id=7)
+    sync(session, row())
+    work = session.get(Work, 1)
+    assert work.volume == Decimal('30') and work.revenue == Decimal('36000')
+    assert work.invoice_review_required
+    assert json.loads(work.invoice_review_details)['revenue_after'] == '43200.00'
+    work.invoice_review_required = False
+    session.commit()
+    sync(session, row())
+    assert not session.get(Work, 1).invoice_review_required
+    sync(session, row('30'))  # Back to the issued snapshot.
+    sync(session, row())  # A new edit to the previously reviewed value must warn again.
+    assert session.get(Work, 1).invoice_review_required
+
+
+def test_queued_correction_is_not_overwritten_or_eligible_for_invoicing(session):
+    seed(session, pickup_submission_key=KEY, volume_sync_pending=True)
+    sync(session, row())
+    assert session.get(Work, 1).volume == Decimal('30')
+    assert get_uninvoiced_by_counterparty(session, 'Клиент') == []
+    assert get_uninvoiced_by_counterparty_for_update(session, 'Клиент') == []
+    assert update_invoice_id(session, [1], 7) == 0
+
+
+def test_reader_revisits_old_marked_reports_and_rejects_duplicate_ids():
+    headers = ['Дата', 'Контрагент', 'Примечание', 'Структура', 'Операция', 'Объект', 'Выручка', 'Объём, м³', 'Единица тарифа', 'Тариф на дату вывоза']
+    values = ['01.10.2026', 'Клиент', f'Площадка [ВЫВОЗ:{KEY}]', 'ЮЛ - Вывоз мусора', 'Поступление по основной деятельности', '1', '43200', '36', 'м³', '1200']
+    client = Mock()
+    sheet = client.open_by_key.return_value.get_worksheet_by_id.return_value
+    sheet.get_all_records.side_effect = ValueError("Header fallback")
+    sheet.get_all_values.return_value = [headers, values]
+    with patch('src.sheets.reader.get_sheets_client', return_value=client), patch('src.sheets.reader._load_schema', return_value={'google_sheet_url': 'https://docs.google.com/spreadsheets/d/s/edit#gid=7'}):
+        records = read_works(last_date=date(2026, 12, 12))
+        assert len(records) == 1 and records[0]['pickup_submission_key'] == KEY
+        sheet.get_all_values.return_value = [headers, values, values]
+        with pytest.raises(ValueError, match='повторные'):
+            read_works()
+
+
+def test_migration_adds_indexed_identity_idempotently():
+    from alembic.migration import MigrationContext
+    from alembic.operations import Operations
+    path = Path(__file__).parents[1] / 'migrations/versions/025_add_pickup_work_identity.py'
+    spec = importlib.util.spec_from_file_location('pickup_identity_migration', path)
+    migration = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(migration)
+    engine = create_engine('sqlite://')
+    with engine.begin() as conn:
+        conn.execute(text('CREATE TABLE works(id INTEGER PRIMARY KEY, counterparty_name TEXT, date DATE, invoice_id INT)'))
+        migration.op = Operations(MigrationContext.configure(conn))
+        migration.upgrade()
+        migration.upgrade()
+        assert {'uq_works_pickup_submission', 'idx_works_invoice_review'} <= {i['name'] for i in inspect(conn).get_indexes('works')}
+
+
+def test_source_snapshot_read_before_delivery_cannot_undo_that_correction(session):
+    seed(session, pickup_submission_key=KEY)
+    def read_old_snapshot(**kwargs):
+        session.execute(text("INSERT INTO bunker_pickup_volume_corrections(report_id,revision,from_volume,to_volume,delivered_at) VALUES(1,1,30,36,:time)"),
+                        {'time': (datetime.now() + timedelta(seconds=5)).isoformat(' ')})
+        session.execute(text("UPDATE bunker_pickup_reports SET volume_revision=1,corrected_volume_m3=36 WHERE id=1"))
+        session.execute(text("UPDATE works SET volume=36,revenue=43200 WHERE id=1"))
+        return [row('30')]
+    with patch('src.sheets.sync.get_session', return_value=session), patch('src.sheets.sync.read_counterparties', return_value=[]), \
+         patch('src.sheets.sync.read_works', side_effect=read_old_snapshot):
+        sync_sheets_to_mysql()
+    assert session.get(Work,1).volume == Decimal('36')
+    assert session.get(Work,1).revenue == Decimal('43200')
+
+
+def test_first_stable_link_survives_note_edit_before_the_first_sync(session):
+    import hashlib
+    original = {'Дата': '01.10.2026', 'Контрагент': 'Клиент', 'Примечание': 'Площадка',
+                'Структура': 'ЮЛ - Вывоз мусора', 'Операция': 'Поступление по основной деятельности', 'Объект': '1'}
+    values = [original['Дата'], original['Контрагент'], f'Площадка [ВЫВОЗ:{KEY}]', original['Структура'], original['Операция'], '1']
+    old_hash = hashlib.sha256('|'.join(values).encode()).hexdigest()
+    seed(session, sheet_row_hash=old_hash)
+    session.execute(text('UPDATE bunker_pickup_reports SET sheet_row=:row WHERE id=1'), {'row': json.dumps(original)})
+    session.commit()
+    assert sync(session, dict(row(hash='note-edited-in-sheets'), note='Уточнённая площадка')) == 0
+    assert session.scalar(select(func.count()).select_from(Work)) == 1
+    assert session.get(Work,1).pickup_submission_key == KEY

@@ -35,6 +35,7 @@ def get_uninvoiced_by_counterparty(
     stmt = _apply_date_bounds(
         select(Work)
         .where(Work.invoice_id.is_(None))
+        .where(Work.volume_sync_pending.is_(False))
         .where(Work.counterparty_name == counterparty_name),
         date_from=date_from,
         date_to=date_to,
@@ -72,6 +73,7 @@ def get_uninvoiced_by_counterparty_for_update(
     stmt = _apply_date_bounds(
         select(Work)
         .where(Work.invoice_id.is_(None))
+        .where(Work.volume_sync_pending.is_(False))
         .where(Work.counterparty_name == counterparty_name),
         date_from=date_from,
         date_to=date_to,
@@ -87,6 +89,7 @@ def get_all_uninvoiced_counterparties(session: Session) -> list[str]:
     result = session.execute(
         select(Work.counterparty_name)
         .where(Work.invoice_id.is_(None))
+        .where(Work.volume_sync_pending.is_(False))
         .distinct()
     )
     return [row[0] for row in result.all()]
@@ -102,6 +105,7 @@ def count_uninvoiced_before_date(
     result = session.execute(
         select(func.count(Work.id))
         .where(Work.invoice_id.is_(None))
+        .where(Work.volume_sync_pending.is_(False))
         .where(Work.counterparty_name == counterparty_name)
         .where(Work.date < before_date)
     )
@@ -126,7 +130,7 @@ def exists_by_hash(session: Session, sheet_row_hash: str) -> bool:
 def get_by_hash(session: Session, sheet_row_hash: str) -> Work | None:
     """Получение работы по хешу строки Google Sheets."""
     result = session.execute(
-        select(Work).where(Work.sheet_row_hash == sheet_row_hash).limit(1)
+        select(Work).where(Work.sheet_row_hash == sheet_row_hash).limit(1).with_for_update()
     )
     return result.scalars().first()
 
@@ -145,6 +149,7 @@ def create(
     tariff: Decimal | None = None,
     revenue: Decimal | None = None,
     sheet_row_hash: str,
+    pickup_submission_key: str | None = None,
 ) -> Work:
     """Создание записи о работе."""
     work = Work(
@@ -159,6 +164,7 @@ def create(
         billing_unit=billing_unit,
         tariff=tariff,
         sheet_row_hash=sheet_row_hash,
+        pickup_submission_key=pickup_submission_key,
     )
     session.add(work)
     session.flush()
@@ -177,6 +183,7 @@ def update_revenue_by_hash_if_uninvoiced(
         update(Work)
         .where(Work.sheet_row_hash == sheet_row_hash)
         .where(Work.invoice_id.is_(None))
+        .where(Work.volume_sync_pending.is_(False))
         .values(revenue=revenue)
     )
     return result.rowcount or 0
@@ -222,6 +229,15 @@ def update_invoice_id(
         update(Work)
         .where(Work.id.in_(work_ids))
         .where(Work.invoice_id.is_(None))
+        .where(Work.volume_sync_pending.is_(False))
         .values(invoice_id=invoice_id)
     )
     return result.rowcount or 0
+
+
+def get_by_submission_keys(session: Session, keys: list[str]) -> dict[str, Work]:
+    found = {}
+    for offset in range(0, len(keys), 500):
+        rows = session.execute(select(Work).where(Work.pickup_submission_key.in_(keys[offset:offset + 500])).order_by(Work.pickup_submission_key).with_for_update()).scalars()
+        found.update((work.pickup_submission_key, work) for work in rows)
+    return found

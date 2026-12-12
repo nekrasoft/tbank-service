@@ -4,17 +4,21 @@
 from __future__ import annotations
 
 import logging
+import json
 import re
 from datetime import date, datetime
 from decimal import Decimal, InvalidOperation, ROUND_HALF_UP
 
 from sqlalchemy.orm import Session
+from sqlalchemy import select, func
 
 from src.db.connection import get_session
 from src.db.repos import counterparties as cp_repo
 from src.db.repos import works as works_repo
 from src.db.repos import works_files as works_files_repo
 from src.sheets.reader import read_counterparties, read_works
+from src.sheets.invoice_review import record_invoice_difference
+from src.sheets.pickup_volume_source import lock_reports, record_source_volume, original_work_hash
 
 logger = logging.getLogger(__name__)
 _VALID_INN_LENGTHS = {10, 12}
@@ -393,8 +397,13 @@ def sync_sheets_to_mysql(
         cp_created, cp_updated, cp_skipped = _sync_counterparties_rows(session, cp_rows)
 
         last_date = from_date or works_repo.get_max_date(session)
+        source_read_at = session.execute(select(func.current_timestamp())).scalar_one()
         rows = read_works(sheet_url=sheet_url, sheet_name=sheet_name, last_date=last_date)
 
+        keys = sorted({row['pickup_submission_key'] for row in rows if row.get('pickup_submission_key')})
+        volume_keys = sorted({row['pickup_submission_key'] for row in rows if row.get('pickup_submission_key') and row.get('billing_unit') == 'м³'})
+        reports_by_key = lock_reports(session, volume_keys)
+        works_by_key = works_repo.get_by_submission_keys(session, keys)
         added = 0
         revenue_updated = 0
         volume_updated = 0
@@ -420,8 +429,36 @@ def sync_sheets_to_mysql(
                 )
                 continue
 
-            existing_work = works_repo.get_by_hash(session, row["sheet_row_hash"])
+            key = row.get("pickup_submission_key")
+            report = reports_by_key.get(key)
+            if report:
+                expected_contractor = json.loads(report['sheet_row']).get('Контрагент')
+                if expected_contractor and expected_contractor != row['counterparty_name']:
+                    raise ValueError('Контрагент строки не совпадает с исходным фотоотчётом')
+            # A correction delivered after the Sheets read must not be overwritten by that stale snapshot.
+            if report and report['volume_updated_at'] and report['volume_updated_at'] >= source_read_at.replace(microsecond=0):
+                continue
+            existing_work = works_by_key.get(key)
+            if existing_work is None:
+                existing_work = works_repo.get_by_hash(session, row["sheet_row_hash"])
+            if existing_work is None and report:
+                legacy_hash = original_work_hash(report, key)
+                if legacy_hash and legacy_hash != row["sheet_row_hash"]:
+                    existing_work = works_repo.get_by_hash(session, legacy_hash)
             if existing_work is not None:
+                if key:
+                    if existing_work.counterparty_name != row['counterparty_name']:
+                        raise ValueError('Контрагент строки не совпадает с исходной работой фотоотчёта')
+                    if existing_work.pickup_submission_key not in (None, key):
+                        raise ValueError("Работа уже связана с другим фотоотчётом")
+                    existing_work.pickup_submission_key = key
+                    existing_work.sheet_row_hash = row["sheet_row_hash"]
+                if existing_work.volume_sync_pending:
+                    continue
+                if report:
+                    record_source_volume(session, report, parsed_volume)
+                if existing_work.invoice_id is not None and key and row.get("billing_unit") == "м³":
+                    record_invoice_difference(existing_work, parsed_volume, _parse_revenue(row.get("tariff")), parsed_revenue)
                 if existing_work.invoice_id is None:
                     existing_work.billing_unit = row.get("billing_unit") or None
                     existing_work.tariff = _parse_revenue(row.get("tariff"))
@@ -439,6 +476,8 @@ def sync_sheets_to_mysql(
                 waybill_conflicts += link_statuses.count("conflict")
                 continue
 
+            if report:
+                record_source_volume(session, report, parsed_volume)
             work = works_repo.create(
                 session,
                 date=parsed_date,
@@ -452,6 +491,7 @@ def sync_sheets_to_mysql(
                 billing_unit=row.get("billing_unit") or None,
                 tariff=_parse_revenue(row.get("tariff")),
                 sheet_row_hash=row["sheet_row_hash"],
+                pickup_submission_key=key,
             )
             link_statuses = _link_waybill_files(session, row, work.id)
             waybill_linked += link_statuses.count("linked")

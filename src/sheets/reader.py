@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import hashlib
+import re
 from datetime import date, datetime
 import json
 import logging
@@ -149,13 +150,21 @@ def read_works(
             records.append(rec)
 
     works = []
+    seen_submissions = set()
     for row in records:
         date_val = row.get("Дата", "")
         if not date_val or not str(date_val).strip():
             continue
         date_str = _clean_cell(date_val)
         parsed = _parse_date_safe(date_str)
-        if last_date and parsed is not None and parsed.date() < last_date:
+        raw_note = _clean_cell(row.get("Примечание", ""))
+        markers = re.findall(r"\[ВЫВОЗ:([a-f0-9-]{36})\]", raw_note)
+        if len(markers) > 1 or (markers and markers[0] in seen_submissions):
+            raise ValueError("Обнаружены повторные идентификаторы фотоотчётов в таблице")
+        submission_key = markers[0] if markers else None
+        if submission_key:
+            seen_submissions.add(submission_key)
+        if last_date and parsed is not None and parsed.date() < last_date and not submission_key:
             continue
         counterparty = _clean_cell(row.get("Контрагент", ""))
         raw_note = _clean_cell(row.get("Примечание", ""))
@@ -183,6 +192,7 @@ def read_works(
             "billing_unit": _clean_cell(row.get("Единица тарифа", "")),
             "tariff": row.get("Тариф на дату вывоза", ""),
             "sheet_row_hash": sheet_row_hash,
+            "pickup_submission_key": submission_key,
             "waybill_file_tokens": waybill_file_tokens,
         })
     return works
