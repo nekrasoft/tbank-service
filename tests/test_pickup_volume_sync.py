@@ -22,6 +22,7 @@ def session():
     engine = create_engine('sqlite://')
     Work.__table__.create(engine)
     with engine.begin() as conn:
+        conn.execute(text("CREATE TABLE bunker_pickup_items(report_id INT, estimated_volume_m3 NUMERIC)"))
         conn.execute(text("CREATE TABLE bunker_pickup_reports(id INTEGER PRIMARY KEY, submission_key TEXT UNIQUE, report_type TEXT, trip_volume_m3 NUMERIC, corrected_volume_m3 NUMERIC, volume_revision INT DEFAULT 0, sheet_row TEXT, sheets_status TEXT)"))
         conn.execute(text("CREATE TABLE bunker_pickup_volume_corrections(id INTEGER PRIMARY KEY, report_id INT, revision INT, from_volume NUMERIC, to_volume NUMERIC, source TEXT, reason TEXT, created_at TEXT, delivered_at TEXT, UNIQUE(report_id,revision))"))
         conn.execute(text("INSERT INTO bunker_pickup_reports(id,submission_key,report_type,trip_volume_m3,sheet_row,sheets_status) VALUES(1,:key,'trip',30,:row,'sent')"),
@@ -150,3 +151,25 @@ def test_first_stable_link_survives_note_edit_before_the_first_sync(session):
     assert sync(session, dict(row(hash='note-edited-in-sheets'), note='Уточнённая площадка')) == 0
     assert session.scalar(select(func.count()).select_from(Work)) == 1
     assert session.get(Work,1).pickup_submission_key == KEY
+
+
+def test_bunker_explicit_volume_survives_sync_without_changing_billing(session):
+    seed(session, volume=Decimal('8'), revenue=Decimal('2000'), tariff=None, billing_unit=None, object_count='1')
+    session.execute(text("UPDATE bunker_pickup_reports SET report_type='bunker',trip_volume_m3=NULL WHERE id=1"))
+    session.execute(text('INSERT INTO bunker_pickup_items VALUES(1,8)'))
+    session.commit()
+    record = dict(row('10'), structure='ЮЛ - Контейнеры', billing_unit='', tariff='', revenue='2000')
+    sync(session,record)
+    work=session.get(Work,1)
+    assert work.volume==Decimal('10') and work.revenue==Decimal('2000')
+    assert work.tariff is None and work.billing_unit is None and work.object_count=='1'
+    session.execute(text('UPDATE works SET invoice_id=7 WHERE id=1'))
+    session.commit()
+    sync(session,dict(record,volume='12'))
+    work=session.get(Work,1)
+    assert work.volume==Decimal('10') and work.revenue==Decimal('2000')
+    assert work.invoice_review_required
+    assert json.loads(work.invoice_review_details)['revenue_after']=='2000.00'
+    work.invoice_review_required=False;session.commit()
+    sync(session,dict(record,volume='12'))
+    assert not session.get(Work,1).invoice_review_required

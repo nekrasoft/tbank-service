@@ -8,7 +8,7 @@ def record_invoice_difference(work, volume, tariff, revenue):
     values = [format(Decimal(str(v)), '.2f') if v is not None else None for v in (volume, tariff, revenue)]
     signature = hashlib.sha256('|'.join([str(work.invoice_id), *[v if v is not None else 'null' for v in values]]).encode()).hexdigest()
     baseline = [work.volume, work.tariff, work.revenue]
-    if all(v is not None for v in baseline) and values == [format(Decimal(str(v)), '.2f') for v in baseline]:
+    if values == [format(Decimal(str(v)), '.2f') if v is not None else None for v in baseline]:
         work.invoice_review_signature = signature
         return
     if work.invoice_review_signature == signature:

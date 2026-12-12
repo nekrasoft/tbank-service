@@ -153,6 +153,8 @@ def _prepare_work_note_and_volume(row: dict) -> tuple[str, Decimal | None]:
         return clean_note, note_volume
 
     if structure in _CONTAINER_STRUCTURES:
+        if str(row.get("volume") or "").strip():
+            return note, _parse_revenue(row.get("volume"))
         amount = _parse_positive_decimal(
             row.get("object_count"),
             default=Decimal("1.00"),
@@ -401,7 +403,7 @@ def sync_sheets_to_mysql(
         rows = read_works(sheet_url=sheet_url, sheet_name=sheet_name, last_date=last_date)
 
         keys = sorted({row['pickup_submission_key'] for row in rows if row.get('pickup_submission_key')})
-        volume_keys = sorted({row['pickup_submission_key'] for row in rows if row.get('pickup_submission_key') and row.get('billing_unit') == 'м³'})
+        volume_keys = sorted({row['pickup_submission_key'] for row in rows if row.get('pickup_submission_key') and (row.get('billing_unit') == 'м³' or _normalize_structure(row.get('structure')) in _CONTAINER_STRUCTURES)})
         reports_by_key = lock_reports(session, volume_keys)
         works_by_key = works_repo.get_by_submission_keys(session, keys)
         added = 0
@@ -457,7 +459,7 @@ def sync_sheets_to_mysql(
                     continue
                 if report:
                     record_source_volume(session, report, parsed_volume)
-                if existing_work.invoice_id is not None and key and row.get("billing_unit") == "м³":
+                if existing_work.invoice_id is not None and key and report:
                     record_invoice_difference(existing_work, parsed_volume, _parse_revenue(row.get("tariff")), parsed_revenue)
                 if existing_work.invoice_id is None:
                     existing_work.billing_unit = row.get("billing_unit") or None

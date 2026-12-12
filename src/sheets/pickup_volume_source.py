@@ -4,25 +4,29 @@ import hashlib
 from src.sheets.reader import _clean_cell
 from datetime import datetime
 from decimal import Decimal
-from sqlalchemy import text, table, column, select, and_, DateTime
+from sqlalchemy import text, table, column, select, and_, DateTime, func
 
 
 def lock_reports(session, keys):
     reports = table('bunker_pickup_reports', *[column(name) for name in (
         'id', 'submission_key', 'report_type', 'trip_volume_m3', 'corrected_volume_m3', 'volume_revision', 'sheet_row', 'sheets_status')])
     corrections = table('bunker_pickup_volume_corrections', column('report_id'), column('revision'), column('delivered_at', DateTime()))
+    items = table('bunker_pickup_items', column('report_id'), column('estimated_volume_m3'))
+    bunker_volume = select(func.sum(items.c.estimated_volume_m3)).where(items.c.report_id == reports.c.id).scalar_subquery().label('bunker_volume_m3')
     joined = reports.outerjoin(corrections, and_(reports.c.id == corrections.c.report_id, reports.c.volume_revision == corrections.c.revision))
     found = {}
     for offset in range(0, len(keys), 500):
-        rows = session.execute(select(reports, corrections.c.delivered_at.label('volume_updated_at')).select_from(joined).where(reports.c.submission_key.in_(keys[offset:offset + 500])).order_by(reports.c.submission_key).with_for_update()).mappings()
+        rows = session.execute(select(reports, corrections.c.delivered_at.label('volume_updated_at'), bunker_volume).select_from(joined).where(reports.c.submission_key.in_(keys[offset:offset + 500])).order_by(reports.c.submission_key).with_for_update()).mappings()
         found.update((row['submission_key'], row) for row in rows)
     return found
 
 
 def record_source_volume(session, report, volume):
-    if report is None or report['report_type'] != 'trip' or volume is None:
+    if report is None or report['report_type'] not in ('trip', 'bunker') or volume is None:
         return
     previous = report['corrected_volume_m3'] if report['corrected_volume_m3'] is not None else report['trip_volume_m3']
+    if previous is None and report['report_type'] == 'bunker':
+        previous = report['bunker_volume_m3']
     if previous is None or Decimal(str(previous)) == volume:
         return
     if report['sheets_status'] != 'sent':
