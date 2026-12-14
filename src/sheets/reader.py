@@ -129,6 +129,7 @@ def read_works(
     ]
     try:
         records = worksheet.get_all_records(expected_headers=required_headers)
+        first_data_row = 2
     except Exception:
         # Если expected_headers не совпадают — читаем вручную: ищем строку с заголовками.
         values = worksheet.get_all_values()
@@ -145,13 +146,14 @@ def read_works(
         header_row = [str(c).strip() if c else "" for c in values[header_row_idx]]
         col_indices = {h: i for i, h in enumerate(header_row) if h in required_headers}
         records = []
+        first_data_row = header_row_idx + 2
         for row in values[header_row_idx + 1 :]:
             rec = {h: row[col_indices[h]] if h in col_indices and len(row) > col_indices[h] else "" for h in required_headers}
             records.append(rec)
 
     works = []
     seen_submissions = set()
-    for row in records:
+    for sheet_row_number, row in enumerate(records, start=first_data_row):
         date_val = row.get("Дата", "")
         if not date_val or not str(date_val).strip():
             continue
@@ -182,6 +184,7 @@ def read_works(
 
         works.append({
             "date": date_str,
+            "sheet_row_number": sheet_row_number,
             "counterparty_name": counterparty,
             "note": note,
             "structure": structure,
@@ -254,6 +257,7 @@ def read_counterparties(
     ]
     try:
         records = worksheet.get_all_records(expected_headers=required_headers)
+        first_data_row = 2
     except Exception:
         values = worksheet.get_all_values()
         if not values or len(values) < 2:
@@ -273,6 +277,7 @@ def read_counterparties(
         header_row = [str(c).strip() if c else "" for c in values[header_row_idx]]
         col_indices = {h: i for i, h in enumerate(header_row) if h in required_headers}
         records = []
+        first_data_row = header_row_idx + 2
         for row in values[header_row_idx + 1 :]:
             rec = {h: row[col_indices[h]] if h in col_indices and len(row) > col_indices[h] else "" for h in required_headers}
             records.append(rec)

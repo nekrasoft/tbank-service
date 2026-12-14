@@ -374,6 +374,15 @@ def _link_waybill_files(session: Session, row: dict, work_id: int) -> list[str]:
     return statuses
 
 
+def _log_identity_conflict(row: dict, reason: str, *, report=None, work=None, expected_counterparty=None) -> None:
+    logger.warning(
+        "Пропуск конфликтной строки: строка таблицы=%s; дата=%s; фотоотчёт=%s; работа=%s; "
+        "контрагент таблицы=%r; ожидаемый контрагент=%r; причина=%s",
+        row.get('sheet_row_number', '—'), row.get('date', '—'), report['id'] if report else '—',
+        work.id if work is not None else '—', row.get('counterparty_name'), expected_counterparty, reason,
+    )
+
+
 def sync_sheets_to_mysql(
     sheet_url: str | None = None,
     sheet_name: str | None = None,
@@ -386,7 +395,9 @@ def sync_sheets_to_mysql(
     1) Контрагенты (лист `Контрагенты`) → таблица counterparties (upsert).
     2) Работы (основной лист) → таблица works.
 
-    Для работ читаются строки с датой >= from_date, если он задан, иначе >= последней импортированной.
+    Обычные работы читаются с from_date или последней импортированной даты.
+    Строки с метками фотоотчётов перепроверяются независимо от даты.
+    Конфликты идентичности пропускаются с предупреждением; остальные ошибки откатывают импорт.
     Для работ применяется дедупликация по sheet_row_hash.
     Возвращает количество добавленных строк.
     """
@@ -412,6 +423,7 @@ def sync_sheets_to_mysql(
         waybill_linked = 0
         waybill_missing = 0
         waybill_conflicts = 0
+        identity_conflicts = 0
         for row in rows:
             parsed_revenue = _parse_revenue(row.get("revenue"))
             note, parsed_volume = _prepare_work_note_and_volume(row)
@@ -436,7 +448,10 @@ def sync_sheets_to_mysql(
             if report:
                 expected_contractor = json.loads(report['sheet_row']).get('Контрагент')
                 if expected_contractor and expected_contractor != row['counterparty_name']:
-                    raise ValueError('Контрагент строки не совпадает с исходным фотоотчётом')
+                    identity_conflicts += 1
+                    _log_identity_conflict(row, 'Контрагент строки не совпадает с исходным фотоотчётом',
+                        report=report, work=works_by_key.get(key), expected_counterparty=expected_contractor)
+                    continue
             # A correction delivered after the Sheets read must not be overwritten by that stale snapshot.
             if report and report['volume_updated_at'] and report['volume_updated_at'] >= source_read_at.replace(microsecond=0):
                 continue
@@ -450,9 +465,15 @@ def sync_sheets_to_mysql(
             if existing_work is not None:
                 if key:
                     if existing_work.counterparty_name != row['counterparty_name']:
-                        raise ValueError('Контрагент строки не совпадает с исходной работой фотоотчёта')
+                        identity_conflicts += 1
+                        _log_identity_conflict(row, 'Контрагент строки не совпадает с исходной работой фотоотчёта',
+                            report=report, work=existing_work, expected_counterparty=existing_work.counterparty_name)
+                        continue
                     if existing_work.pickup_submission_key not in (None, key):
-                        raise ValueError("Работа уже связана с другим фотоотчётом")
+                        identity_conflicts += 1
+                        _log_identity_conflict(row, 'Работа уже связана с другим фотоотчётом',
+                            report=report, work=existing_work, expected_counterparty=existing_work.counterparty_name)
+                        continue
                     existing_work.pickup_submission_key = key
                     existing_work.sheet_row_hash = row["sheet_row_hash"]
                 if existing_work.volume_sync_pending:
@@ -503,7 +524,7 @@ def sync_sheets_to_mysql(
 
         session.commit()
         logger.info(
-            "Синхронизация: контрагенты — создано %s, обновлено %s, пропущено %s; работы — добавлено %s, обновлено выручки %s, обновлено объема %s; путевые листы — привязано %s, не найдено %s, конфликты %s (обработано строк: %s)",
+            "Синхронизация: контрагенты — создано %s, обновлено %s, пропущено %s; работы — добавлено %s, обновлено выручки %s, обновлено объема %s; путевые листы — привязано %s, не найдено %s, конфликты %s; конфликтных строк пропущено %s (обработано строк: %s)",
             cp_created,
             cp_updated,
             cp_skipped,
@@ -513,6 +534,7 @@ def sync_sheets_to_mysql(
             waybill_linked,
             waybill_missing,
             waybill_conflicts,
+            identity_conflicts,
             len(rows),
         )
         return added

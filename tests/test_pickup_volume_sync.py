@@ -173,3 +173,70 @@ def test_bunker_explicit_volume_survives_sync_without_changing_billing(session):
     work.invoice_review_required=False;session.commit()
     sync(session,dict(record,volume='12'))
     assert not session.get(Work,1).invoice_review_required
+
+
+@pytest.mark.parametrize('kind', ['report_counterparty', 'work_counterparty', 'work_report_link'])
+def test_identity_conflict_is_logged_and_other_rows_commit(session, caplog, kind):
+    seed(session, invoice_id=7)
+    expected='Клиент'
+    if kind=='report_counterparty':
+        expected='Контрагент фотоотчёта'
+        session.execute(text('UPDATE bunker_pickup_reports SET sheet_row=:row WHERE id=1'), {'row':json.dumps({'Контрагент':expected,'Объём, м³':'30'})})
+    elif kind=='work_counterparty':
+        expected='Контрагент работы'
+        session.execute(text('UPDATE works SET counterparty_name=:name WHERE id=1'),{'name':expected})
+    else:
+        session.execute(text("UPDATE works SET pickup_submission_key='22345678-1234-1234-1234-123456789abc' WHERE id=1"))
+    session.add(Work(id=2,date=date(2026,10,1),counterparty_name='Клиент',sheet_row_hash='valid-existing',volume=30,tariff=1200,revenue=36000))
+    session.commit()
+    before=dict(session.execute(text('SELECT * FROM works WHERE id=1')).mappings().one())
+    records=[dict(row('40'),sheet_row_number=1238), dict(row('36','valid-existing'),pickup_submission_key=None,sheet_row_number=1239),
+             dict(row('40','valid-new'),pickup_submission_key=None,sheet_row_number=1240)]
+    with patch('src.sheets.sync.get_session',return_value=session), patch('src.sheets.sync.read_counterparties',return_value=[]), \
+         patch('src.sheets.sync.read_works',return_value=records),caplog.at_level('INFO'):
+        added=sync_sheets_to_mysql()
+    assert added==1
+    assert dict(session.execute(text('SELECT * FROM works WHERE id=1')).mappings().one())==before
+    assert session.get(Work,2).volume==Decimal('36')
+    assert session.scalar(select(func.count()).select_from(Work))==3
+    assert session.scalar(text('SELECT COUNT(*) FROM bunker_pickup_volume_corrections'))==0
+    assert session.scalar(text('SELECT corrected_volume_m3 FROM bunker_pickup_reports WHERE id=1')) is None
+    assert '1238' in caplog.text and 'фотоотчёт=1' in caplog.text
+    assert "контрагент таблицы='Клиент'" in caplog.text
+    assert expected in caplog.text
+    assert 'конфликтных строк пропущено 1' in caplog.text
+
+
+def test_unexpected_database_error_still_aborts_and_rolls_back(session):
+    seed(session)
+    with patch('src.sheets.sync.get_session',return_value=session), patch('src.sheets.sync.read_counterparties',return_value=[]), \
+         patch('src.sheets.sync.read_works',return_value=[row()]), patch('src.sheets.sync.record_source_volume',side_effect=RuntimeError('unexpected database failure')):
+        with pytest.raises(RuntimeError,match='unexpected database failure'):
+            sync_sheets_to_mysql()
+    assert session.get(Work,1).volume==Decimal('30')
+
+
+@pytest.mark.parametrize('fallback,expected_row', [(False,3),(True,4)])
+def test_reader_preserves_physical_sheet_row_numbers(fallback, expected_row):
+    headers=['Дата','Контрагент','Примечание','Структура','Операция','Объект','Выручка','Объём, м³','Единица тарифа','Тариф на дату вывоза']
+    values=['23.11.2026','Клиент','Площадка','ЮЛ - Контейнеры','Поступление по основной деятельности','1','2000','8','','']
+    client=Mock()
+    sheet=client.open_by_key.return_value.get_worksheet_by_id.return_value
+    if fallback:
+        sheet.get_all_records.side_effect=ValueError('Header on second row')
+        sheet.get_all_values.return_value=[['Сводная таблица'],headers,[],values]
+    else:
+        sheet.get_all_records.return_value=[dict.fromkeys(headers,''),dict(zip(headers,values))]
+    with patch('src.sheets.reader.get_sheets_client',return_value=client),patch('src.sheets.reader._load_schema',return_value={'google_sheet_url':'https://docs.google.com/spreadsheets/d/s/edit#gid=7'}):
+        result=read_works()
+    assert len(result)==1 and result[0]['sheet_row_number']==expected_row
+
+
+def test_conflict_log_quotes_counterparty_names_without_log_injection(caplog):
+    from src.sheets.sync import _log_identity_conflict
+    with caplog.at_level('WARNING'):
+        _log_identity_conflict(dict(row(),counterparty_name='Клиент\nПоддельная запись',sheet_row_number=15),
+                               'Контрагент не совпадает',expected_counterparty='Исходный клиент')
+    message=caplog.records[-1].getMessage()
+    assert len(message.splitlines())==1
+    assert 'Клиент\\nПоддельная запись' in message and 'Исходный клиент' in message

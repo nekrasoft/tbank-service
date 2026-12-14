@@ -41,7 +41,7 @@ def main() -> None:
         "--from-date",
         type=_parse_date_arg,
         default=None,
-        help="Принудительно читать строки начиная с даты DD.MM.YYYY (для backfill выручки)",
+        help="Читать обычные работы с DD.MM.YYYY; строки с метками фотоотчётов перепроверяются за весь период",
     )
     args = parser.parse_args()
 
