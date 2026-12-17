@@ -421,8 +421,7 @@ def build_invoice_items(
             segments_by_type[op_type].append(active)
 
         display_name = ops_config.get(op_type, {}).get("display_name") or op_type
-        price_rec = _get_price_record(op_type)
-        vat = (price_rec.vat if price_rec else "None") or "None"
+        vat = "5"
 
         for segment in segments_by_type.get(op_type, []):
             amount = Decimal(segment["amount"]).quantize(_MONEY_Q, rounding=ROUND_HALF_UP)
