@@ -185,6 +185,7 @@ def read_works(
         works.append({
             "date": date_str,
             "sheet_row_number": sheet_row_number,
+            "source_note": raw_note,
             "counterparty_name": counterparty,
             "note": note,
             "structure": structure,

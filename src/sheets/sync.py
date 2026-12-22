@@ -19,6 +19,7 @@ from src.db.repos import works_files as works_files_repo
 from src.sheets.reader import read_counterparties, read_works
 from src.sheets.invoice_review import record_invoice_difference
 from src.sheets.pickup_volume_source import lock_reports, record_source_volume, original_work_hash
+from src.sheets.counterparty_changes import rows_awaiting_counterparty_delivery
 
 logger = logging.getLogger(__name__)
 _VALID_INN_LENGTHS = {10, 12}
@@ -412,6 +413,8 @@ def sync_sheets_to_mysql(
         last_date = from_date or works_repo.get_max_date(session)
         source_read_at = session.execute(select(func.current_timestamp())).scalar_one()
         rows = read_works(sheet_url=sheet_url, sheet_name=sheet_name, last_date=last_date)
+        blocked_changes = rows_awaiting_counterparty_delivery(session, rows, source_read_at)
+        rows = [row for row in rows if row['sheet_row_hash'] not in blocked_changes]
 
         keys = sorted({row['pickup_submission_key'] for row in rows if row.get('pickup_submission_key')})
         volume_keys = sorted({row['pickup_submission_key'] for row in rows if row.get('pickup_submission_key') and (row.get('billing_unit') == 'м³' or _normalize_structure(row.get('structure')) in _CONTAINER_STRUCTURES)})
