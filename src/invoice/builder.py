@@ -41,6 +41,8 @@ def _load_operation_type_map() -> dict[tuple[str, str], str]:
         oper = (data.get("операция") or "").strip()
         if struct and oper:
             _OPERATION_TYPE_MAP[(struct, oper)] = op_type
+            for alias in data.get('structure_aliases', []):
+                _OPERATION_TYPE_MAP[(alias.strip(), oper)] = op_type
     return _OPERATION_TYPE_MAP
 
 
@@ -344,7 +346,7 @@ def build_invoice_items(
         unit = "шт"
         if op_type == "hourly_work":
             if billing_unit != "ч":
-                raise ValueError(f"Не заполнена единица тарифа для почасовой работы {w.id}")
+                raise ValueError(f"Не заполнена единица тарифа для аренды техники {w.id}")
             amount_dec = _parse_revenue(w.object_count)
             unit_price = _parse_revenue(getattr(w, "tariff", None))
             revenue = _parse_revenue(getattr(w, "revenue", None))

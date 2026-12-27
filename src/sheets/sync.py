@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import logging
+import hashlib
 import json
 import re
 from datetime import date, datetime
@@ -51,6 +52,7 @@ _BOOL_FALSE_VALUES = {
 }
 _VOLUME_Q = Decimal("0.01")
 _CONTAINER_VOLUME_M3 = Decimal("8.00")
+_RENTAL_STRUCTURES = ('ЮЛ - Аренда техники', 'ЮЛ - Почасовая работа')
 _TRIP_REMOVAL_STRUCTURES = {
     "юл - вывоз мусора",
     "фл - вывоз мусора",
@@ -66,6 +68,20 @@ _VOLUME_NOTE_RE = re.compile(
     r"(?:м\s*(?:3|³)|м\^?3|куб\.?\s*м\.?)?",
     re.IGNORECASE,
 )
+
+
+def _find_renamed_rental_work(session: Session, row: dict):
+    if row.get('structure') not in _RENTAL_STRUCTURES:
+        return None
+    for structure in _RENTAL_STRUCTURES:
+        if structure == row['structure']:
+            continue
+        fields = [row['date'], row['counterparty_name'], row.get('source_note', row.get('note') or ''),
+                  structure, row.get('operation') or '', row.get('object_count') or '1']
+        candidate = works_repo.get_by_hash(session, hashlib.sha256('|'.join(fields).encode()).hexdigest())
+        if candidate is not None and candidate.structure in _RENTAL_STRUCTURES:
+            return candidate
+    return None
 
 
 def _parse_date(date_str: str) -> date | None:
@@ -465,6 +481,8 @@ def sync_sheets_to_mysql(
                 legacy_hash = original_work_hash(report, key)
                 if legacy_hash and legacy_hash != row["sheet_row_hash"]:
                     existing_work = works_repo.get_by_hash(session, legacy_hash)
+            if existing_work is None:
+                existing_work = _find_renamed_rental_work(session, row)
             if existing_work is not None:
                 if key:
                     if existing_work.counterparty_name != row['counterparty_name']:
@@ -477,10 +495,14 @@ def sync_sheets_to_mysql(
                         _log_identity_conflict(row, 'Работа уже связана с другим фотоотчётом',
                             report=report, work=existing_work, expected_counterparty=existing_work.counterparty_name)
                         continue
-                    existing_work.pickup_submission_key = key
-                    existing_work.sheet_row_hash = row["sheet_row_hash"]
                 if existing_work.volume_sync_pending:
                     continue
+                if key:
+                    existing_work.pickup_submission_key = key
+                    existing_work.sheet_row_hash = row["sheet_row_hash"]
+                if row.get('structure') in _RENTAL_STRUCTURES:
+                    existing_work.structure = _RENTAL_STRUCTURES[0]
+                    existing_work.sheet_row_hash = row['sheet_row_hash']
                 if report:
                     record_source_volume(session, report, parsed_volume)
                 if existing_work.invoice_id is not None and key and report:
@@ -509,7 +531,7 @@ def sync_sheets_to_mysql(
                 date=parsed_date,
                 counterparty_name=row["counterparty_name"],
                 note=note,
-                structure=row["structure"],
+                structure=_RENTAL_STRUCTURES[0] if row['structure'] in _RENTAL_STRUCTURES else row['structure'],
                 operation=row["operation"],
                 object_count=row["object_count"],
                 volume=parsed_volume,

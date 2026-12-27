@@ -16,11 +16,15 @@ def hourly(id=1, hours='2.5', tariff='1500'):
                 tariff=Decimal(tariff), revenue=Decimal(hours)*Decimal(tariff), note='Площадка')
 
 
-def test_hourly_invoice_uses_hours_and_snapshot_tariff():
+@pytest.mark.parametrize('structure', ['ЮЛ - Почасовая работа', 'ЮЛ - Аренда техники'])
+def test_hourly_invoice_uses_hours_and_snapshot_tariff(structure):
+    works = [hourly(), hourly(2, '1.25')]
+    for work in works:
+        work.structure = structure
     with patch('src.invoice.builder.prices_repo.get_by_counterparty_and_operation', return_value=SimpleNamespace(price=999, vat='None')):
-        items = build_invoice_items(MagicMock(), [hourly(), hourly(2, '1.25')], counterparty_id=1)
+        items = build_invoice_items(MagicMock(), works, counterparty_id=1)
     assert len(items) == 1
-    assert items[0]['name'] == 'Услуги спец.техники'
+    assert items[0]['name'] == 'Аренда техники'
     assert items[0]['amount'] == 3.75
     assert items[0]['price'] == 1500
     assert items[0]['unit'] == 'ч'

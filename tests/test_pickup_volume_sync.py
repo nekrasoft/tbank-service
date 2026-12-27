@@ -240,3 +240,27 @@ def test_conflict_log_quotes_counterparty_names_without_log_injection(caplog):
     message=caplog.records[-1].getMessage()
     assert len(message.splitlines())==1
     assert 'Клиент\\nПоддельная запись' in message and 'Исходный клиент' in message
+
+
+@pytest.mark.parametrize('before,after', [
+    ('ЮЛ - Почасовая работа', 'ЮЛ - Аренда техники'),
+    ('ЮЛ - Аренда техники', 'ЮЛ - Почасовая работа'),
+])
+def test_rental_structure_rename_without_marker_keeps_invoiced_work_identity(session, before, after):
+    import hashlib
+    raw_note = 'Площадка [ПЛ:abc12345678]'
+    def identity(structure):
+        return hashlib.sha256(f'11.12.2026|Клиент|{raw_note}|{structure}|Поступление по основной деятельности|2.5'.encode()).hexdigest()
+    seed(session, structure=before, operation='Поступление по основной деятельности', object_count='2.5',
+         date=date(2026, 12, 11), volume=None, tariff=Decimal('4000'), revenue=Decimal('10000'),
+         billing_unit='ч', sheet_row_hash=identity(before), invoice_id=99)
+    record = dict(date='11.12.2026', counterparty_name='Клиент', source_note=raw_note, note='Площадка',
+                  structure=after, operation='Поступление по основной деятельности', object_count='2.5',
+                  sheet_row_hash=identity(after), billing_unit='ч', tariff='4000', revenue='10000')
+    assert sync(session, record) == 0
+    assert sync(session, record) == 0
+    work = session.get(Work, 1)
+    assert work.structure == 'ЮЛ - Аренда техники'
+    assert work.sheet_row_hash == identity(after)
+    assert work.invoice_id == 99 and work.revenue == Decimal('10000')
+    assert session.scalar(select(func.count()).select_from(Work)) == 1
